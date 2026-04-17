@@ -1,0 +1,24 @@
+# Build artifacts
+*.o
+*.obj
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
+*.d
+
+# IDE / tooling
+.vscode/
+.idea/
+Debug/
+Release/
+.settings/
+.cproject
+.project
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+__MACOSX/

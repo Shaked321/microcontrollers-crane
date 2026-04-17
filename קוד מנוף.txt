@@ -1,0 +1,327 @@
+#include "em_device.h"
+#include "em_chip.h"
+#include "em_cmu.h"
+#include "em_gpio.h"
+#include "em_timer.h"
+#include "em_eusart.h"
+#include "gpiointerrupt.h"
+#include "sl_segmentlcd.h"
+#include "sl_segmentlcd_config.h"
+#include "sl_segmentlcd.h"
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
+
+// Motor control pins for L293D
+#define MOTOR_ROTATE_FWD gpioPortD  // Rotation motor forward
+#define MOTOR_ROTATE_BWD gpioPortD  // Rotation motor backward
+#define MOTOR_LOAD_UP    gpioPortD  // Load motor up
+#define MOTOR_LOAD_DOWN  gpioPortD  // Load motor down
+
+#define PIN_ROTATE_FWD   9        // L293D Input 1
+#define PIN_ROTATE_BWD   12        // L293D Input 2
+#define PIN_LOAD_UP      13        // L293D Input 3
+#define PIN_LOAD_DOWN    14        // L293D Input 4
+
+// Buttons
+#define BUTTON_LOAD_UP      gpioPortB
+#define BUTTON_LOAD_DOWN    gpioPortB
+
+#define PIN_BUTTON_LOAD_UP      1
+#define PIN_BUTTON_LOAD_DOWN    6
+
+// LEDs
+#define LED_LOAD_UP      gpioPortC
+#define LED_LOAD_DOWN    gpioPortC
+
+#define PIN_LED_LOAD_UP      10
+#define PIN_LED_LOAD_DOWN    11
+
+// Speed configuration
+#define BUTTON_SPEED    80
+#define BLUETOOTH_SPEED 50
+
+
+// PWM frequency and initial duty cycle
+#define PWM_FREQ         1000
+#define PIN_PWM          11      // PWM Enable pin
+
+
+// Global variable for Duty Cycle used in IRQ
+static volatile float dutyCycle;
+volatile bool switch_state = false; // Global variable for switch state
+
+//---------------------------------------------------------------------------
+//*** INITIALIZATIONS
+//---------------------------------------------------------------------------
+
+/***************************************************************************//**
+ * GPIO interrupt handler function
+ ******************************************************************************/
+void toggle_switch_state(uint8_t pin)
+{
+    if (pin == 10)  // Check if the interrupt is caused by pin 10
+    {
+        switch_state = !switch_state;  // Toggle the state
+    }
+}
+
+/***************************************************************************//**
+ * GPIO initialization for buttons and PWM
+ ******************************************************************************/
+void gpio_init(void)
+{
+    CMU_ClockEnable(cmuClock_GPIO, true);
+
+    // Configure PD11 as output for PWM
+    GPIO_PinModeSet(gpioPortD, 11, gpioModePushPull, 0);
+
+    // Configure PB0 and PB1 as inputs with pull-up resistors
+    GPIO_PinModeSet(gpioPortB, 6, gpioModeInputPull, 1); // Button 0- open gate
+    GPIO_PinModeSet(gpioPortB, 1, gpioModeInputPull, 1); // Button 1- close gate
+
+    // Configure motor control pins
+    GPIO_PinModeSet(MOTOR_ROTATE_FWD, PIN_ROTATE_FWD, gpioModePushPull, 0);
+    GPIO_PinModeSet(MOTOR_ROTATE_BWD, PIN_ROTATE_BWD, gpioModePushPull, 0);
+    GPIO_PinModeSet(MOTOR_LOAD_UP, PIN_LOAD_UP, gpioModePushPull, 0);
+    GPIO_PinModeSet(MOTOR_LOAD_DOWN, PIN_LOAD_DOWN, gpioModePushPull, 0);
+
+    // Configure button pins
+//    GPIO_PinModeSet(BUTTON_ROTATE_RIGHT, PIN_BUTTON_ROTATE_RIGHT, gpioModeInputPull, 1);
+//    GPIO_PinModeSet(BUTTON_ROTATE_LEFT, PIN_BUTTON_ROTATE_LEFT, gpioModeInputPull, 1);
+    GPIO_PinModeSet(BUTTON_LOAD_UP, PIN_BUTTON_LOAD_UP, gpioModeInputPull, 1);
+    GPIO_PinModeSet(BUTTON_LOAD_DOWN, PIN_BUTTON_LOAD_DOWN, gpioModeInputPull, 1);
+
+    // Configure LED pins
+//    GPIO_PinModeSet(LED_ROTATE_RIGHT, PIN_LED_ROTATE_RIGHT, gpioModePushPull, 0);
+//    GPIO_PinModeSet(LED_ROTATE_LEFT, PIN_LED_ROTATE_LEFT, gpioModePushPull, 0);
+    GPIO_PinModeSet(LED_LOAD_UP, PIN_LED_LOAD_UP, gpioModePushPull, 0);
+    GPIO_PinModeSet(LED_LOAD_DOWN, PIN_LED_LOAD_DOWN, gpioModePushPull, 0);
+}
+
+/***************************************************************************//**
+ * GPIO interrupt initialization
+ ******************************************************************************/
+void switch_interrupt_init(void)
+{
+    CMU_ClockEnable(cmuClock_GPIO, true);
+
+    // Configure pin PD10 as input with pull-up resistor
+    GPIO_PinModeSet(gpioPortD, 10, gpioModeInputPull, 1);
+
+    // Initialize GPIO interrupts
+    GPIOINT_Init();
+
+    // Register the interrupt handler function
+    GPIOINT_CallbackRegister(10, toggle_switch_state);
+
+    // Enable interrupts for PD10
+    GPIO_ExtIntConfig(gpioPortD, 10, 10, true, true, true);
+    NVIC_ClearPendingIRQ(GPIO_EVEN_IRQn);
+    NVIC_EnableIRQ(GPIO_EVEN_IRQn);
+}
+
+/***************************************************************************//**
+ * TIMER0 initialization for generating PWM
+ ******************************************************************************/
+void timer_init(void)
+{
+    CMU_ClockEnable(cmuClock_TIMER0, true);
+
+    uint32_t timerFreq = CMU_ClockFreqGet(cmuClock_TIMER0);
+    uint32_t topValue = timerFreq / PWM_FREQ;
+
+    TIMER_Init_TypeDef timerInit = TIMER_INIT_DEFAULT;
+    TIMER_InitCC_TypeDef timerCCInit = TIMER_INITCC_DEFAULT;
+
+    timerInit.enable = false; // Do not start the timer immediately
+    timerCCInit.mode = timerCCModePWM; // Set PWM mode
+
+    TIMER_Init(TIMER0, &timerInit);
+    TIMER_InitCC(TIMER0, 0, &timerCCInit);
+
+    GPIO->TIMERROUTE[0].ROUTEEN  = GPIO_TIMER_ROUTEEN_CC0PEN;
+    GPIO->TIMERROUTE[0].CC0ROUTE = (gpioPortD << _GPIO_TIMER_CC0ROUTE_PORT_SHIFT) | (11 << _GPIO_TIMER_CC0ROUTE_PIN_SHIFT);
+
+    TIMER_TopSet(TIMER0, topValue);
+    dutyCycle = BUTTON_SPEED;
+    TIMER_CompareSet(TIMER0, 0, (topValue * dutyCycle) / 100);
+
+    TIMER_Enable(TIMER0, true);
+}
+
+/***************************************************************************//**
+ * Bluetooth communication initialization (EUSART2).
+ ******************************************************************************/
+void BT_init(void)
+{
+    CMU_ClockEnable(cmuClock_GPIO, true);
+    CMU_ClockEnable(cmuClock_EUSART2, true);
+
+    GPIO_PinModeSet(gpioPortD, 7, gpioModePushPull, 1); // TX
+    GPIO_PinModeSet(gpioPortD, 8, gpioModeInput, 0);    // RX
+
+    GPIO->EUSARTROUTE[0].TXROUTE = (gpioPortD << _GPIO_EUSART_TXROUTE_PORT_SHIFT)| (7 << _GPIO_EUSART_TXROUTE_PIN_SHIFT);
+    GPIO->EUSARTROUTE[0].RXROUTE = (gpioPortD << _GPIO_EUSART_RXROUTE_PORT_SHIFT)| (8 << _GPIO_EUSART_RXROUTE_PIN_SHIFT);
+    GPIO->EUSARTROUTE[0].ROUTEEN = GPIO_EUSART_ROUTEEN_TXPEN | GPIO_EUSART_ROUTEEN_RXPEN;
+
+    EUSART_UartInit_TypeDef init = EUSART_UART_INIT_DEFAULT_HF;
+    init.advancedSettings = NULL;
+    init.baudrate = 9600;
+    init.enable = eusartEnable;
+
+    EUSART_UartInitHf(EUSART2, &init);
+}
+
+/***************************************************************************//**
+ * LCD Initialization
+ ******************************************************************************/
+void LCD_init(void)
+{
+  CMU_ClockEnable(cmuClock_LCD, true);
+  sl_segment_lcd_init(false);
+}
+
+/***************************************************************************//**
+ * Application initialization.
+ ******************************************************************************/
+void app_init(void)
+{
+    CHIP_Init();
+    gpio_init();
+    timer_init();
+    BT_init();
+    switch_interrupt_init();
+    LCD_init();
+}
+
+
+//---------------------------------------------------------------------------
+//*** FUNCTIONS
+//---------------------------------------------------------------------------
+
+/***************************************************************************//**
+ * Movement control functions
+ ******************************************************************************/
+void setMotorSpeed(uint8_t speed,uint32_t topValue) {
+    if (speed > 100) speed = 100;
+    dutyCycle = speed;
+    TIMER_CompareSet(TIMER0, 0, (topValue * dutyCycle) / 100);
+}
+void rotateRight() {
+    GPIO_PinOutSet(MOTOR_ROTATE_FWD, PIN_ROTATE_FWD);
+    GPIO_PinOutClear(MOTOR_ROTATE_BWD, PIN_ROTATE_BWD);
+
+}
+void rotateLeft() {
+    GPIO_PinOutClear(MOTOR_ROTATE_FWD, PIN_ROTATE_FWD);
+    GPIO_PinOutSet(MOTOR_ROTATE_BWD, PIN_ROTATE_BWD);
+}
+void stopRotation(void) {
+    GPIO_PinOutClear(MOTOR_ROTATE_FWD, PIN_ROTATE_FWD);
+    GPIO_PinOutClear(MOTOR_ROTATE_BWD, PIN_ROTATE_BWD);
+}
+void loadUp() {
+    GPIO_PinOutSet(MOTOR_LOAD_UP, PIN_LOAD_UP);
+    GPIO_PinOutClear(MOTOR_LOAD_DOWN, PIN_LOAD_DOWN);
+    GPIO_PinOutSet(LED_LOAD_UP, PIN_LED_LOAD_UP);
+    GPIO_PinOutClear(LED_LOAD_DOWN, PIN_LED_LOAD_DOWN);
+}
+void loadDown() {
+    GPIO_PinOutClear(MOTOR_LOAD_UP, PIN_LOAD_UP);
+    GPIO_PinOutSet(MOTOR_LOAD_DOWN, PIN_LOAD_DOWN);
+    GPIO_PinOutSet(LED_LOAD_DOWN, PIN_LED_LOAD_DOWN);
+    GPIO_PinOutClear(LED_LOAD_UP, PIN_LED_LOAD_UP);
+}
+void stopLoad(void) {
+    GPIO_PinOutClear(MOTOR_LOAD_UP, PIN_LOAD_UP);
+    GPIO_PinOutClear(MOTOR_LOAD_DOWN, PIN_LOAD_DOWN);
+    GPIO_PinOutClear(LED_LOAD_UP, PIN_LED_LOAD_UP);
+    GPIO_PinOutClear(LED_LOAD_DOWN, PIN_LED_LOAD_DOWN);
+}
+
+/***************************************************************************//**
+ * Receive a character from the Bluetooth module.
+ ******************************************************************************/
+char uartReceiveChar(void)
+{
+    while (!(EUSART2->STATUS & EUSART_STATUS_RXFL) && switch_state);
+    return EUSART2->RXDATA;
+}
+
+/***************************************************************************//**
+ * Process Bluetooth commands to control the motors
+ ******************************************************************************/
+void Get_BT_Signal(void)
+{
+    char received = uartReceiveChar();
+
+    if (received == 'r')
+    {
+        rotateRight();
+    }
+    else if (received == 'l')
+    {
+        rotateLeft();
+    }
+    else if (received == 'u')
+    {
+        loadUp();
+    }
+    else if (received == 'd')
+    {
+        loadDown();
+    }
+    else if (received == 's')
+    {
+        stopLoad();
+    }
+    else if (received == 'f')
+    {
+        stopRotation();
+    }
+}
+
+/***************************************************************************//**
+ * Process Buttons commands to control the motors
+ ******************************************************************************/
+void Get_BUTTONS_Signal(void){
+  if (!GPIO_PinInGet(BUTTON_LOAD_UP, PIN_BUTTON_LOAD_UP)) {
+    loadUp();
+  }
+  else if (!GPIO_PinInGet(BUTTON_LOAD_DOWN, PIN_BUTTON_LOAD_DOWN)) {
+    loadDown();
+  }
+  else {
+    stopLoad();
+  }
+}
+
+/***************************************************************************//**
+ ** LCD text message function.
+ ******************************************************************************/
+void LCD_text_massage(char *text)
+{
+  sl_segment_lcd_write(text);
+}
+
+//---------------------------------------------------------------------------
+//*** Command processing loop.
+//---------------------------------------------------------------------------
+void app_process_action(void)
+{
+    uint32_t topValue = TIMER_TopGet(TIMER0);
+
+    while (switch_state)
+    {
+        setMotorSpeed(BLUETOOTH_SPEED,topValue);
+        Get_BT_Signal();
+    }
+
+    while (!switch_state)
+    {
+        // Handle button inputs
+        setMotorSpeed(BUTTON_SPEED,topValue);
+        Get_BUTTONS_Signal();
+    }
+}
